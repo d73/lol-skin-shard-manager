@@ -1,6 +1,7 @@
 *.html
 __pycache__/
 *.pyc
-match_cache/
+/data/
 .env
 *.log
+/secrets.txt
