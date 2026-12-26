@@ -30,11 +30,12 @@ USAGE
     python lol-skins.py
 
     A temporary local page shows progress and the searchable gallery while
-    match history and cached thumbnails refresh. Open the saved HTML for
+    match history and missing thumbnails load. Open the saved HTML for
     offline use after the script finishes. --no-open skips the local server.
     Shared metadata and artwork live in data/skin_cache/catalog.json and
-    data/skin_cache/graphics. Full splash art loads from Riot Data Dragon on
-    hover or click, with CommunityDragon as a fallback. The browser caches it.
+    data/skin_cache/graphics. Hover shows the original thumbnail. The browser
+    preloads splash art from Riot Data Dragon with CommunityDragon as a fallback.
+    Click to view it.
     Account stats live in
     data/match_cache/<Riot ID>-<hash>.
     Each run saves the signed-in account's inventory. The HTML includes
@@ -708,8 +709,9 @@ class LiveReport:
                 elif self.path == root + "gallery" and report.gallery is not None:
                     body = report.gallery
                     mime = "text/html"
-                elif self.path == root + "images":
-                    body = json.dumps(report.changes)
+                elif re.fullmatch(root + r"images/[0-9]{1,8}", self.path):
+                    offset = int(self.path.rsplit("/", 1)[1])
+                    body = json.dumps(list(report.changes.items())[offset:])
                     mime = "application/json"
                 elif self.path == root + "state":
                     done = report.done
@@ -916,22 +918,25 @@ function fillStats(stats, status) {
 showAccount();
 const refreshButton = document.getElementById('refresh');
 refreshButton.onclick = () => location.reload();
-let imagesUpdated = false;
+let imagesUpdated = 0;
+let liveReport = false;
 async function watchStats() {
+  liveReport = true;
   refreshButton.disabled = true;
   try {
     const state = await (await fetch('state')).json();
     fillStats(state.stats, state.status + (state.refreshing ? ' Refreshing thumbnails...' : ''));
-    if (!state.refreshing && state.changed && !imagesUpdated) {
-      const changes = await (await fetch('images')).json();
-      for (const [id, data] of Object.entries(changes)) {
+    if (state.changed > imagesUpdated) {
+      const changes = await (await fetch('images/' + imagesUpdated)).json();
+      for (const [id, data] of changes) {
         document.querySelectorAll('[data-image="' + id + '"]').forEach(img => {
           img.src = 'data:image/jpeg;base64,' + data;
         });
       }
-      imagesUpdated = true;
+      imagesUpdated += changes.length;
     }
     if (state.done) {
+      window.dispatchEvent(new Event('thumbnails-ready'));
       await fetch('ack');
       setInterval(() => fetch('ack').catch(() => {}), 20000);
       refreshButton.title = 'Update League inventory and match history';
@@ -1002,7 +1007,7 @@ def build_html(sections, accounts, init):
   .card {{ width:260px; background:#151a24; border-radius:8px; overflow:hidden; text-align:center; padding-bottom:6px; border:2px solid #4ad9e0; }}
   .card img {{ width:260px; height:153px; object-fit:cover; display:block; cursor:zoom-in; }}
   .card.shard {{ background:transparent; border:2px dashed #888; opacity:0.7; }}
-  .noimg {{ width:260px; height:153px; display:flex; align-items:center; justify-content:center; color:#666; font-size:11px; }}
+  .card img:not([src]) {{ color:#9aa0a6; font-size:13px; }}
   .name {{ font-size:12px; padding:6px 4px 2px 4px; }}
   .chromas {{ font-size:10px; color:#9aa0a6; padding-bottom:4px; }}
   .shard-badge {{ font-size:10px; color:#e0b84b; padding-bottom:4px; text-transform:uppercase; letter-spacing:0.03em; }}
@@ -1099,14 +1104,14 @@ function filterSkins() {{
   const original = dialog.querySelector('a');
   const caption = document.getElementById('splash-name');
   const downloads = new Map();
-  let hoverTimer, pointer, active, selected;
+  let pointer, selected;
 
-  async function downloadArt(button) {{
-    for (const url of [button.dataset.splash, button.dataset.fallback]) {{
+  async function downloadArt(urls, priority) {{
+    for (const url of urls) {{
       if (!url) continue;
       try {{
         // Reuse the browser's disk cache across report loads, including offline.
-        const response = await fetch(url, {{cache:'force-cache', referrerPolicy:'no-referrer',
+        const response = await fetch(url, {{priority, cache:'force-cache', referrerPolicy:'no-referrer',
                                            signal:AbortSignal.timeout(8000)}});
         if (!response.ok || !response.headers.get('Content-Type')?.startsWith('image/')) continue;
         const blob = await response.blob();
@@ -1118,11 +1123,12 @@ function filterSkins() {{
     return null;
   }}
 
-  function loadArt(button) {{
-    const url = button.dataset.splash;
+  function loadArt(button, priority = 'high', tile = false) {{
+    const urls = tile ? [button.dataset.tile] : [button.dataset.splash, button.dataset.fallback];
+    const url = urls[0];
     if (!url) return Promise.resolve(null);
     if (!downloads.has(url)) {{
-      const request = downloadArt(button).then(src => {{
+      const request = downloadArt(urls, priority).then(src => {{
         if (!src) downloads.delete(url);
         return src;
       }});
@@ -1131,30 +1137,53 @@ function filterSkins() {{
     return downloads.get(url);
   }}
 
+  async function preloadArt(tilesOnly = false) {{
+    const buttons = [...document.querySelectorAll('.art-button')];
+    // Shared cards across accounts use the same pending request and blob URL.
+    const queue = new Map();
+    for (const button of buttons) {{
+      const thumb = button.querySelector('img');
+      if (thumb && !thumb.src && button.dataset.tile && (tilesOnly || !liveReport)) {{
+        queue.set(thumb, async () => {{
+          const src = await loadArt(button, 'low', true);
+          if (src) thumb.src = src;
+        }});
+      }}
+    }}
+    if (!tilesOnly) {{
+      for (const button of buttons) {{
+        const url = button.dataset.splash;
+        if (url && !queue.has(url)) queue.set(url, () => loadArt(button, 'low'));
+      }}
+    }}
+    const jobs = queue.values();
+    async function worker() {{
+      for (const job of jobs) await job();
+    }}
+    await Promise.all([worker(), worker(), worker()]);
+  }}
+  window.addEventListener('load', () => preloadArt(), {{once:true}});
+  window.addEventListener('thumbnails-ready', () => preloadArt(true), {{once:true}});
+
   function hidePreview() {{
-    clearTimeout(hoverTimer);
-    active = null;
+    pointer = null;
     preview.style.display = 'none';
   }}
-  previewImg.onload = () => {{ if (active) position(pointer); }};
+  previewImg.onload = () => {{ if (pointer) position(pointer); }};
   dialog.addEventListener('click', e => {{ if (e.target === dialog) dialog.close(); }});
   document.querySelectorAll('.art-button').forEach(button => {{
     const thumb = button.querySelector('img');
     button.addEventListener('mouseenter', e => {{
-      if (dialog.open) return;
+      if (dialog.open || !thumb?.src) return;
       pointer = e;
-      active = button;
-      hoverTimer = setTimeout(async () => {{
-        const src = await loadArt(button) || thumb?.src;
-        if (active !== button || !src) return;
-        previewImg.src = src;
-        preview.style.display = 'block';
-        position(pointer);
-      }}, 180);
+      previewImg.src = thumb.src;
+      preview.style.display = 'block';
+      position(e);
     }});
     button.addEventListener('mousemove', e => {{
+      if (!pointer) return;
       pointer = e;
-      if (active) position(e);
+      position(e);
     }});
     button.addEventListener('mouseleave', hidePreview);
     button.addEventListener('click', async () => {{
@@ -1167,7 +1196,7 @@ function filterSkins() {{
       const src = await loadArt(button);
       if (!dialog.open || selected !== button) return;
       caption.textContent = src ? name : name + ' · Full artwork unavailable';
-      if (src || thumb) {{
+      if (src || thumb?.src) {{
         original.querySelector('img').src = src || thumb.src;
         original.querySelector('img').alt = name;
         if (src) original.href = src;
@@ -1304,7 +1333,7 @@ def main():
         report.close()
 
 
-def download_thumbnail(lcu, skin, path, previous=None):
+def download_thumbnail(lcu, skin, path):
     splash = f"/lol-game-data/assets/v1/champion-splashes/{skin['championId']}/{skin['id']}.jpg"
     for source in (splash, skin.get("tilePath")):
         if not source:
@@ -1313,8 +1342,8 @@ def download_thumbnail(lcu, skin, path, previous=None):
             image = lcu.get_bytes(source)
         except OSError:
             continue
-        if not image or image == previous:
-            return previous
+        if not image:
+            continue
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             temp = path.with_suffix(f".{random_secrets.token_hex(6)}.tmp")
@@ -1323,19 +1352,14 @@ def download_thumbnail(lcu, skin, path, previous=None):
         except OSError as exc:
             print(f"Thumbnail cache write failed: {exc}", file=sys.stderr)
         return image
-    return previous
+    return None
 
 
-def refresh_thumbnails(lcu, cache, cached, report):
+def load_thumbnails(lcu, cache, missing, report):
     try:
-        for sid, skin in cached.items():
-            path = cache / f"{sid}.jpg"
-            try:
-                previous = path.read_bytes()
-            except OSError:
-                continue
-            image = download_thumbnail(lcu, skin, path, previous)
-            if image != previous:
+        for sid, skin in missing.items():
+            image = download_thumbnail(lcu, skin, cache / f"{sid}.jpg")
+            if image:
                 report.changes[str(sid)] = base64.b64encode(image).decode("ascii")
     finally:
         report.refreshing = False
@@ -1357,7 +1381,7 @@ def splash_urls(skin):
     return primary, escape(fallback)
 
 
-def render_inventory(snapshot, args, cache, cached, lcu, live):
+def render_inventory(snapshot, args, cache, missing):
     owned = snapshot["owned"]
     shards = snapshot["shards"]
     by_champ = {}
@@ -1379,12 +1403,10 @@ def render_inventory(snapshot, args, cache, cached, lcu, live):
             image = path.read_bytes()
         except OSError:
             image = None
-        if image and live:
-            cached[sid] = skin
-        elif not image and live:
-            image = download_thumbnail(lcu, skin, path)
+        if not image:
+            missing[sid] = skin
         name = escape(skin["name"])
-        img_tag = "<div class='noimg'>no image</div>"
+        img_tag = f"<img data-image='{sid}' alt='{name}'>"
         if image:
             b64 = base64.b64encode(image).decode("ascii")
             img_tag = f"<img data-image='{sid}' src='data:image/jpeg;base64,{b64}' alt='{name}'>"
@@ -1402,10 +1424,12 @@ def render_inventory(snapshot, args, cache, cached, lcu, live):
             card_class = "card"
 
         splash, fallback = splash_urls(skin)
+        tile = fallback.replace("_splash_uncentered_", "_splash_tile_") if not image else ""
+        tile_attr = f" data-tile='{tile}'" if tile else ""
         return (
             f"<div class='{card_class}' data-name='{name.lower()}'>"
             f"<button class='art-button' data-skin='{name}' data-splash='{splash}' data-fallback='{fallback}' "
-            f"aria-label='View splash art for {name}'>{img_tag}</button>"
+            f"aria-label='View splash art for {name}'{tile_attr}>{img_tag}</button>"
             f"<div class='name'>{name}</div>{note}</div>"
         )
 
@@ -1575,7 +1599,7 @@ def generate(args, parser, report, workers):
         report.status = "Showing cached game stats. Updating..."
     stats_job = workers.submit(load_stats, account, riot_api_key, region, summoner, lcu, champ_name_for, report)
     cache = shared / "graphics"
-    cached = {}
+    missing = {}
     def describe_skin(skin):
         return dict(id=skin["id"], name=skin["name"], championId=skin["championId"],
                     champion=champ_name_for(skin["championId"]), tilePath=skin.get("tilePath"),
@@ -1595,15 +1619,15 @@ def generate(args, parser, report, workers):
     accounts = []
     galleries = []
 
-    def add_account(name, stats, inventory, live=False):
+    def add_account(name, stats, inventory):
         gallery, info = ("", "")
         if inventory:
-            gallery, info = render_inventory(inventory, args, cache, cached, lcu, live)
+            gallery, info = render_inventory(inventory, args, cache, missing)
         accounts.append(dict(name=name, stats=stats, info=info, roster=inventory.get("roster"),
                              lootAvailable=inventory.get("lootAvailable", False)))
         galleries.append(f"<div class='inventory' hidden>{gallery}</div>")
 
-    add_account(display_name, report.stats, snapshot, live=True)
+    add_account(display_name, report.stats, snapshot)
     # A renamed Riot ID can leave multiple directories for one account.
     seen = {account.name.rsplit("-", 1)[-1]}
     for path in sorted(account.parent.glob("*/stats.json"), key=lambda p: p.stat().st_mtime, reverse=True):
@@ -1621,10 +1645,10 @@ def generate(args, parser, report, workers):
     def render(init):
         return build_html(content, accounts, init)
 
-    report.refreshing = bool(cached)
+    report.refreshing = bool(missing)
     if report.server:
         report.gallery = render("watchStats();")
-    refresh_job = workers.submit(refresh_thumbnails, lcu, cache, cached, report)
+    refresh_job = workers.submit(load_thumbnails, lcu, cache, missing, report)
     try:
         fresh = stats_job.result()
     except Exception as exc:
@@ -1644,8 +1668,9 @@ def generate(args, parser, report, workers):
     refresh_job.result()
     if report.changes:
         def update_image(match):
-            return match[1] + report.changes.get(match[2], match[3])
-        content = re.sub(r"(<img data-image='(\d+)' src='data:image/jpeg;base64,)([^']*)", update_image, content)
+            data = report.changes.get(match[1])
+            return match[0] + f" src='data:image/jpeg;base64,{data}'" if data else match[0]
+        content = re.sub(r"<img data-image='(\d+)'(?= alt=)", update_image, content)
     accounts[0]["stats"] = report.stats
     init = f"fillStats(accounts[0].stats, {json.dumps(report.status)});".replace("<", r"\u003c")
     out_path = Path(args.out)
