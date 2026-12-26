@@ -33,7 +33,10 @@ USAGE
     match history and cached thumbnails refresh. Open the saved HTML for
     offline use after the script finishes. --no-open skips the local server.
     Shared metadata and artwork live in data/skin_cache/catalog.json and
-    data/skin_cache/graphics. Account stats live in data/match_cache/<Riot ID>-<hash>.
+    data/skin_cache/graphics. Full splash art loads from Riot Data Dragon on
+    hover or click, with CommunityDragon as a fallback. The browser caches it.
+    Account stats live in
+    data/match_cache/<Riot ID>-<hash>.
     Each run saves the signed-in account's inventory. The HTML includes
     cached stats and available inventories from all accounts in this cache.
     All/Combined sums wins and games and omits the inventory panels.
@@ -1010,6 +1013,13 @@ def build_html(sections, accounts, init):
   .shards-toggle input {{ margin:0; }}
   #hover-preview {{ position:fixed; display:none; z-index:1000; pointer-events:none; }}
   #hover-preview img {{ display:block; max-width:min(90vw, 900px); max-height:85vh; border-radius:10px; box-shadow:0 8px 32px rgba(0,0,0,0.6); border:2px solid #2a2f3a; }}
+  .art-button {{ display:block; border:0; padding:0; background:none; color:inherit; cursor:zoom-in; }}
+  .art-button:focus-visible {{ outline:3px solid #83dce2; outline-offset:-3px; }}
+  #splash {{ background:#151a24; color:#edf2fa; border:1px solid #465269; border-radius:10px; padding:0; }}
+  #splash::backdrop {{ background:#000c; }}
+  #splash img {{ display:block; max-width:94vw; max-height:80vh; }}
+  #splash footer {{ display:flex; align-items:center; justify-content:space-between; padding:10px 16px; gap:16px; }}
+  #splash button {{ background:none; color:#83dce2; font:inherit; border:0; cursor:pointer; }}
 </style>
 </head><body>
 <header>
@@ -1038,6 +1048,10 @@ def build_html(sections, accounts, init):
 <div id='no-results'>No matches.</div>
 {sections}
 <div id='hover-preview'><img alt=''></div>
+<dialog id='splash' aria-labelledby='splash-name'>
+  <a target='_blank' rel='noopener' title='Open original image'><img alt=''></a>
+  <footer><span id='splash-name'></span><form method='dialog'><button>Close</button></form></footer>
+</dialog>
 <script>
 function filterSkins() {{
   var query = document.getElementById('search').value.trim().toLowerCase();
@@ -1081,15 +1095,85 @@ function filterSkins() {{
     preview.style.top = Math.max(pad, y) + 'px';
   }}
 
-  document.querySelectorAll('.card img').forEach(function(img) {{
-    img.addEventListener('mouseenter', function(e) {{
-      previewImg.src = img.src;
-      preview.style.display = 'block';
-      position(e);
+  const dialog = document.getElementById('splash');
+  const original = dialog.querySelector('a');
+  const caption = document.getElementById('splash-name');
+  const downloads = new Map();
+  let hoverTimer, pointer, active, selected;
+
+  async function downloadArt(button) {{
+    for (const url of [button.dataset.splash, button.dataset.fallback]) {{
+      if (!url) continue;
+      try {{
+        // Reuse the browser's disk cache across report loads, including offline.
+        const response = await fetch(url, {{cache:'force-cache', referrerPolicy:'no-referrer',
+                                           signal:AbortSignal.timeout(8000)}});
+        if (!response.ok || !response.headers.get('Content-Type')?.startsWith('image/')) continue;
+        const blob = await response.blob();
+        const bitmap = await createImageBitmap(blob);
+        bitmap.close();
+        return URL.createObjectURL(blob);
+      }} catch {{ /* Try the alternate source, then the embedded thumbnail. */ }}
+    }}
+    return null;
+  }}
+
+  function loadArt(button) {{
+    const url = button.dataset.splash;
+    if (!url) return Promise.resolve(null);
+    if (!downloads.has(url)) {{
+      const request = downloadArt(button).then(src => {{
+        if (!src) downloads.delete(url);
+        return src;
+      }});
+      downloads.set(url, request);
+    }}
+    return downloads.get(url);
+  }}
+
+  function hidePreview() {{
+    clearTimeout(hoverTimer);
+    active = null;
+    preview.style.display = 'none';
+  }}
+  previewImg.onload = () => {{ if (active) position(pointer); }};
+  dialog.addEventListener('click', e => {{ if (e.target === dialog) dialog.close(); }});
+  document.querySelectorAll('.art-button').forEach(button => {{
+    const thumb = button.querySelector('img');
+    button.addEventListener('mouseenter', e => {{
+      if (dialog.open) return;
+      pointer = e;
+      active = button;
+      hoverTimer = setTimeout(async () => {{
+        const src = await loadArt(button) || thumb?.src;
+        if (active !== button || !src) return;
+        previewImg.src = src;
+        preview.style.display = 'block';
+        position(pointer);
+      }}, 180);
     }});
-    img.addEventListener('mousemove', position);
-    img.addEventListener('mouseleave', function() {{
-      preview.style.display = 'none';
+    button.addEventListener('mousemove', e => {{
+      pointer = e;
+      if (active) position(e);
+    }});
+    button.addEventListener('mouseleave', hidePreview);
+    button.addEventListener('click', async () => {{
+      hidePreview();
+      selected = button;
+      const name = button.dataset.skin;
+      caption.textContent = name + ' · Loading…';
+      original.hidden = true;
+      dialog.showModal();
+      const src = await loadArt(button);
+      if (!dialog.open || selected !== button) return;
+      caption.textContent = src ? name : name + ' · Full artwork unavailable';
+      if (src || thumb) {{
+        original.querySelector('img').src = src || thumb.src;
+        original.querySelector('img').alt = name;
+        if (src) original.href = src;
+        else original.removeAttribute('href');
+        original.hidden = false;
+      }}
     }});
   }});
 }})();
@@ -1257,6 +1341,22 @@ def refresh_thumbnails(lcu, cache, cached, report):
         report.refreshing = False
 
 
+def splash_urls(skin):
+    # The asset folder preserves internal names (MonkeyKing) and Jade variants.
+    path = skin.get("tilePath") or ""
+    match = re.search(r"/Characters/([A-Za-z0-9_]+)/", path, re.I)
+    if not match:
+        return "", ""
+    key = match[1].replace("KhaZix", "Khazix")
+    number = int(skin["id"]) % 1000
+    primary = f"https://ddragon.leagueoflegends.com/cdn/img/champion/splash/{key}_{number}.jpg"
+    fallback = ""
+    if "_splash_tile_" in path.lower():
+        asset = path.lower().removeprefix("/lol-game-data/assets/").replace("_splash_tile_", "_splash_uncentered_")
+        fallback = "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default/" + asset
+    return primary, escape(fallback)
+
+
 def render_inventory(snapshot, args, cache, cached, lcu, live):
     owned = snapshot["owned"]
     shards = snapshot["shards"]
@@ -1301,8 +1401,11 @@ def render_inventory(snapshot, args, cache, cached, lcu, live):
             )
             card_class = "card"
 
+        splash, fallback = splash_urls(skin)
         return (
-            f"<div class='{card_class}' data-name='{name.lower()}'>{img_tag}"
+            f"<div class='{card_class}' data-name='{name.lower()}'>"
+            f"<button class='art-button' data-skin='{name}' data-splash='{splash}' data-fallback='{fallback}' "
+            f"aria-label='View splash art for {name}'>{img_tag}</button>"
             f"<div class='name'>{name}</div>{note}</div>"
         )
 
