@@ -647,15 +647,32 @@ update();
 class LiveReport:
     """Serve only this run's report and progress on a private loopback URL."""
     def __init__(self):
+        self.server = None
+        self.refresh = threading.Event()
+        self.ack = threading.Event()
+        self.reset()
+
+    def reset(self):
+        self.done = False
+        self.ack.clear()
         self.steps = []
         self.gallery = None
         self.status = "Loading game stats..."
         self.stats = None
         self.changes = {}
         self.refreshing = False
-        self.done = False
-        self.ack = threading.Event()
-        self.server = None
+
+    def wait_for_refresh(self):
+        self.done = True
+        if not self.server or not self.ack.wait(30):
+            return False
+        while True:
+            self.ack.clear()
+            if self.refresh.wait(90):
+                self.refresh.clear()
+                return True
+            if not self.ack.is_set():
+                return False
 
     def match_progress(self, count):
         self.status = f"Loading game stats... {count} new matches fetched."
@@ -669,6 +686,15 @@ class LiveReport:
         root = "/" + random_secrets.token_urlsafe(24) + "/"
 
         class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path != root + "refresh" or not report.done:
+                    self.send_error(409)
+                    return
+                report.reset()
+                report.refresh.set()
+                self.send_response(204)
+                self.end_headers()
+
             def log_message(self, *args):
                 pass
 
@@ -708,12 +734,16 @@ class LiveReport:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         if not webbrowser.open_new_tab(f"http://127.0.0.1:{self.server.server_port}{root}"):
-            self.ack.set()
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
 
     def close(self):
+        failed = not self.done
         self.done = True
         if self.server:
-            self.ack.wait(30)
+            if failed:
+                self.ack.wait(30)
             self.server.shutdown()
             self.server.server_close()
 
@@ -729,7 +759,22 @@ let roster;
 let lootAvailable;
 let statsOnly = false;
 let activeGallery;
-accounts.forEach((account, i) => selector.add(new Option(account.name, String(i))));
+accounts.forEach((account, i) => {
+  selector.add(new Option(account.name, String(i)));
+  const gallery = galleries[i];
+  const existing = new Set(Array.from(gallery.querySelectorAll('section'), s => s.dataset.champ));
+  for (const champ of account.roster || []) {
+    const key = champ.name.toLowerCase();
+    if (champ.owned || champ.shards || existing.has(key)) continue;
+    const section = document.createElement('section');
+    section.dataset.champ = key;
+    section.className = 'search-only';
+    section.style.display = 'none';
+    section.innerHTML = '<h2></h2><div class="playrate"></div><div class="winrate"></div>';
+    section.querySelector('h2').textContent = champ.name;
+    gallery.append(section);
+  }
+});
 selector.value = '0';
 selector.addEventListener('change', () => {
   search.value = '';
@@ -786,15 +831,15 @@ function showAccount() {
     });
   }
   filterSkins();
-  if (statsOnly || !total) return;
+  if (statsOnly) return;
   activeGallery.querySelectorAll('section').forEach(section => {
     const name = section.dataset.champ;
-    const games = summaryStats.games[name] || 0;
-    const wins = summaryStats.wins[name] || 0;
+    const games = summaryStats?.games[name] || 0;
+    const wins = summaryStats?.wins[name] || 0;
     section.querySelector('.playrate').textContent =
-      'Play Rate: ' + games + ' / ' + total + ' games';
+      total ? 'Play Rate: ' + games + ' / ' + total + ' games' : 'Game stats unavailable';
     section.querySelector('.winrate').textContent = games ?
-      'Win Rate: ' + wins + ' / ' + games + ' games' : '';
+      'Win Rate: ' + wins + ' / ' + games + ' games (' + (100 * wins / games).toFixed(1) + '%)' : '';
   });
 }
 function renderSummary() {
@@ -810,9 +855,8 @@ function renderSummary() {
   }).filter(c => c.games > 0);
   const byGames = (a, b) => b.games - a.games || a.name.localeCompare(b.name);
   players.sort(byGames);
-  const regular = players.filter(c => c.games >= 10);
-  const unskinned = regular.filter(c => !c.owned);
-  const ranked = document.getElementById('min-games').checked ? regular : players;
+  const eligible = id => document.getElementById(id).checked ? players.filter(c => c.games >= 10) : players;
+  const ranked = eligible('min-games');
   const byRate = (a, b) => b.wins / b.games - a.wins / a.games || byGames(a, b);
   function list(id, champs, describe, empty = 'None') {
     const target = document.getElementById(id);
@@ -853,13 +897,13 @@ function renderSummary() {
     filterSkins();
     return;
   }
-  list('with-shards', unskinned.filter(c => c.shards > 0),
+  list('with-shards', eligible('with-shards-min-games').filter(c => !c.owned && c.shards > 0),
        c => gamesLabel(c) + ' · ' + c.shards + (c.shards === 1 ? ' shard' : ' shards'),
        lootAvailable ? 'None' : 'Shard inventory unavailable');
-  list('without-shards', unskinned.filter(c => c.shards === 0), gamesLabel,
+  list('without-shards', eligible('without-shards-min-games').filter(c => !c.owned && c.shards === 0), gamesLabel,
        lootAvailable ? 'None' : 'Shard inventory unavailable');
 }
-document.getElementById('min-games').addEventListener('change', renderSummary);
+document.querySelectorAll('#summary input[type=checkbox]').forEach(input => input.addEventListener('change', renderSummary));
 function fillStats(stats, status) {
   if (currentStatus === status && JSON.stringify(accounts[0].stats) === JSON.stringify(stats)) return;
   currentStatus = status;
@@ -867,8 +911,11 @@ function fillStats(stats, status) {
   if (selector.value === 'all' || selector.value === '0') showAccount();
 }
 showAccount();
+const refreshButton = document.getElementById('refresh');
+refreshButton.onclick = () => location.reload();
 let imagesUpdated = false;
 async function watchStats() {
+  refreshButton.disabled = true;
   try {
     const state = await (await fetch('state')).json();
     fillStats(state.stats, state.status + (state.refreshing ? ' Refreshing thumbnails...' : ''));
@@ -883,6 +930,20 @@ async function watchStats() {
     }
     if (state.done) {
       await fetch('ack');
+      setInterval(() => fetch('ack').catch(() => {}), 20000);
+      refreshButton.title = 'Update League inventory and match history';
+      refreshButton.onclick = async () => {
+        refreshButton.disabled = true;
+        try {
+          const response = await fetch('refresh', {method: 'POST'});
+          if (!response.ok) throw new Error();
+          location.replace('./');
+        } catch {
+          document.getElementById('status').textContent = 'Refresh unavailable. Run lol-skins.py again.';
+          refreshButton.disabled = false;
+        }
+      };
+      refreshButton.disabled = false;
       return;
     }
     setTimeout(watchStats, 1000);
@@ -901,7 +962,11 @@ def build_html(sections, accounts, init):
 <style>
   body {{ font-family: -apple-system, Segoe UI, sans-serif; background:#0b0e14; color:#e6e6e6; margin:0; padding:24px; }}
   .heading {{ display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:8px; }}
-  #account {{ font:inherit; padding:8px 12px; background:#151a24; color:#e6e6e6; border:1px solid #465269; border-radius:6px; }}
+  .account-controls {{ display:flex; align-items:center; gap:12px; margin-left:auto; }}
+  #account, #refresh {{ font:inherit; padding:8px 12px; background:#151a24; color:#e6e6e6; border:1px solid #465269; border-radius:6px; }}
+  #refresh {{ color:#83dce2; cursor:pointer; }}
+  #refresh:hover {{ border-color:#83dce2; }}
+  #refresh:disabled {{ opacity:.6; cursor:wait; }}
   .stats-only #summary article:nth-child(n+3), .stats-only .shards-toggle {{ display:none; }}
   .stats-only #summary {{ grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); }}
   #matches {{ border-collapse:collapse; width:100%; font-size:14px; font-variant-numeric:tabular-nums; }}
@@ -950,15 +1015,18 @@ def build_html(sections, accounts, init):
 <header>
   <div class='heading'>
     <h1>League of Legends - Fav Champs &amp; Skins</h1>
-    <label>Username <select id='account'><option value='all'>All/Combined</option></select></label>
+    <div class='account-controls'>
+      <label>Username <select id='account'><option value='all'>All/Combined</option></select></label>
+      <button id='refresh' type='button' title='Reload the saved report'>Refresh</button>
+    </div>
   </div>
   <div id='meta' class='meta'></div>
   <div id='status' role='status' style='color:#4ad9e0;font-size:14px;margin-top:8px'></div>
   <div id='summary' role='region' aria-label='Champion summary'>
     <article><h3>Top 5 favorites</h3><small>Most games played</small><ul id='favorites'></ul></article>
     <article><h3>Top 5 win rates</h3><label><input type='checkbox' id='min-games'>10+ games only</label><ul id='best-rates'></ul></article>
-    <article><h3>No skin · Shard available</h3><small>10+ games played</small><ul id='with-shards'></ul></article>
-    <article><h3>No skin · No shards</h3><small>10+ games played</small><ul id='without-shards'></ul></article>
+    <article><h3>No skin · Shard available</h3><label><input type='checkbox' id='with-shards-min-games'>10+ games only</label><ul id='with-shards'></ul></article>
+    <article><h3>No skin · No shards</h3><label><input type='checkbox' id='without-shards-min-games'>10+ games only</label><ul id='without-shards'></ul></article>
   </div>
   <input id='search' type='text' placeholder='Filter by champion or skin name...' oninput='filterSkins()'>
   <label class='shards-toggle'><input id='shards-only' type='checkbox' oninput='filterSkins()'> Only champs with an available skin shard</label>
@@ -986,7 +1054,7 @@ function filterSkins() {{
       return;
     }}
     var champMatch = section.dataset.champ.indexOf(query) !== -1;
-    var sectionHasCard = false;
+    var sectionHasCard = !!query && champMatch && section.classList.contains('search-only');
     section.querySelectorAll('.card').forEach(function(card) {{
       var show = champMatch || card.dataset.name.indexOf(query) !== -1;
       card.style.display = show ? '' : 'none';
@@ -1142,6 +1210,8 @@ def main():
             report.open()
         with ThreadPoolExecutor(max_workers=2) as workers:
             generate(args, parser, report, workers)
+            while report.wait_for_refresh():
+                generate(args, parser, report, workers)
     except BaseException:
         report.status = "Loading stopped. Check the console for details."
         report.progress(report.status)
